@@ -1,6 +1,10 @@
 #include "parakeet.h"
 #include "parakeet-arch.h"
 
+#ifdef PARAKEET_USE_VITISAI
+#include "vitisai/parakeet-vitisai-encoder.h"
+#endif
+
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
@@ -446,6 +450,10 @@ struct parakeet_state {
     std::vector<parakeet_token_data> decoded_token_data;
 
     std::string path_model;
+
+#ifdef PARAKEET_USE_VITISAI
+    parakeet_vitisai_context * ctx_vitisai = nullptr;
+#endif
 
     int32_t n_audio_ctx = 0;
     int32_t sched_encode_n_audio_ctx = 0;
@@ -1440,6 +1448,17 @@ static bool parakeet_model_load(struct parakeet_model_loader * loader, parakeet_
 }
 
 // conv subsampling + conformer encoder
+// returns true when the encoder runs outside of ggml (e.g. AMD Ryzen AI NPU
+// via the VitisAI plugin)
+static bool parakeet_encode_external(const parakeet_state & pstate) {
+#ifndef PARAKEET_USE_VITISAI
+    GGML_UNUSED(pstate);
+    return false;
+#else
+    return pstate.ctx_vitisai != nullptr;
+#endif
+}
+
 static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx, parakeet_state & pstate) {
     const auto & model    = pctx.model;
     const auto & hparams  = model.hparams;
@@ -1464,6 +1483,30 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
     struct ggml_tensor * mel = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_mels, n_mel_time, 1, 1);
     ggml_set_name(mel, "mel");
     ggml_set_input(mel);
+
+    if (parakeet_encode_external(pstate)) {
+        // the external (NPU) encoder consumes the mel input directly and
+        // writes its result into a placeholder tensor; only allocate the
+        // two endpoints of the graph, no compute nodes
+        ggml_build_forward_expand(gf, mel);
+
+        const int32_t subsampl_factor = hparams.subsampling_factor;
+        const int n_frames_out = (n_mel_time + subsampl_factor - 1) / subsampl_factor;
+
+        struct ggml_tensor * enc = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_state, n_frames_out);
+        ggml_set_input(enc); // the external encoder will write into this tensor
+        ggml_set_output(enc);
+        ggml_set_name(enc, "encoder_out");
+
+        pstate.enc_out  = enc;
+        pstate.n_frames = n_frames_out;
+
+        ggml_build_forward_expand(gf, enc);
+
+        ggml_free(ctx0);
+
+        return gf;
+    }
 
     // [freq, time, channels, batch]
     struct ggml_tensor * cur = ggml_conv_2d(ctx0, model.enc_pre_conv_0_w, mel, 2, 2, 1, 1, 1, 1);
@@ -1895,6 +1938,38 @@ static bool parakeet_encode_internal(
 
         ggml_backend_tensor_set(mel, pstate.inp_mel.data(), 0, ggml_nelements(mel)*sizeof(float));
     }
+
+#ifdef PARAKEET_USE_VITISAI
+    if (parakeet_encode_external(pstate)) {
+        // masks, positional frequencies and relative positions are baked
+        // into the pre-compiled NPU graph; only the mel input and the
+        // valid-length scalar are needed
+        struct ggml_tensor * mel = ggml_graph_get_tensor(gf, "mel");
+
+        const auto & mel_inp = pstate.mel;
+        const int n_ctx      = pstate.n_audio_ctx > 0 ? pstate.n_audio_ctx : pctx.model.hparams.n_audio_ctx;
+
+        // number of valid (non padded) mel frames in this window
+        const int n_mel_real = std::max(0, std::min(n_ctx, mel_inp.n_len_org - mel_offset));
+
+        if (!parakeet_vitisai_encode(pstate.ctx_vitisai, mel, n_mel_real, pstate.enc_out)) {
+            PARAKEET_LOG_ERROR("%s: Vitis AI encoder failed\n", __func__);
+            return false;
+        }
+
+        // clamp the decodable frames to the real audio length so the TDT
+        // decoder does not consume encoder output produced from padding
+        const int32_t subsampl_factor = pctx.model.hparams.subsampling_factor;
+        const int n_frames_real = (n_mel_real + subsampl_factor - 1) / subsampl_factor;
+
+        pstate.n_frames = std::min(pstate.n_frames, n_frames_real);
+
+        pstate.t_encode_us += ggml_time_us() - t_start_us;
+        pstate.n_encode++;
+
+        return !(abort_callback && abort_callback(abort_callback_data));
+    }
+#endif
 
     // set attention mask
     {
@@ -2821,6 +2896,18 @@ static std::vector<parakeet_vocab::id> tokenize(const parakeet_vocab & vocab, co
 // interface implementation
 //
 
+#ifdef PARAKEET_USE_VITISAI
+// replaces the .bin suffix with -encoder-vitisai.rai, e.g.
+// ggml-parakeet-tdt-0.6b-v3.bin -> ggml-parakeet-tdt-0.6b-v3-encoder-vitisai.rai
+static std::string parakeet_get_vitisai_path_encoder(std::string path_bin) {
+    if (path_bin.size() > 4 && path_bin.substr(path_bin.size() - 4) == ".bin") {
+        path_bin = path_bin.substr(0, path_bin.size() - 4);
+    }
+    path_bin += "-encoder-vitisai.rai";
+    return path_bin;
+}
+#endif
+
 struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
     parakeet_state * state = new parakeet_state;
 
@@ -2836,6 +2923,21 @@ struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
     state->logits.reserve(ctx->vocab.n_vocab * batch_size);
 
     state->batch = parakeet_batch_init(batch_size);
+
+#ifdef PARAKEET_USE_VITISAI
+    {
+        const auto path_vitisai = parakeet_get_vitisai_path_encoder(ctx->path_model);
+
+        PARAKEET_LOG_INFO("%s: loading Vitis AI encoder model from '%s'\n", __func__, path_vitisai.c_str());
+        state->ctx_vitisai = parakeet_vitisai_init(path_vitisai.c_str());
+        if (!state->ctx_vitisai) {
+            PARAKEET_LOG_WARN("%s: failed to load Vitis AI model from '%s' - falling back to CPU/GPU encoder\n",
+                    __func__, path_vitisai.c_str());
+        } else {
+            PARAKEET_LOG_INFO("%s: Vitis AI encoder loaded\n", __func__);
+        }
+    }
+#endif
 
     // conv/encoder allocator
     bool ok = parakeet_sched_graph_init(state->sched_encode, state->backends,
@@ -3073,6 +3175,12 @@ struct parakeet_context * parakeet_init_with_params(struct parakeet_model_loader
 
 void parakeet_free_state(struct parakeet_state * state) {
     if (state) {
+#ifdef PARAKEET_USE_VITISAI
+        if (state->ctx_vitisai != nullptr) {
+            parakeet_vitisai_free(state->ctx_vitisai);
+            state->ctx_vitisai = nullptr;
+        }
+#endif
         ggml_backend_buffer_free(state->lstm_state.buffer);
         ggml_backend_buffer_free(state->pred_out_buffer);
 
@@ -3442,7 +3550,10 @@ int parakeet_full_with_state(
     const int n_mel_total = state->mel.n_len;
     const int n_audio_ctx = ctx->model.hparams.n_audio_ctx;
 
-    if (n_mel_total <= n_audio_ctx) {
+    if (n_mel_total <= n_audio_ctx || parakeet_encode_external(*state)) {
+        // the chunked path also handles long audio when the encoder runs on
+        // the NPU: the compiled graph has a fixed shape and cannot grow, so
+        // the audio is processed in fixed windows instead
         if (params.progress_callback) {
             params.progress_callback(ctx, state, 0, params.progress_callback_user_data);
         }
@@ -3558,6 +3669,18 @@ int parakeet_chunk(
     }
     state->n_audio_ctx = params.audio_ctx;
 
+#ifdef PARAKEET_USE_VITISAI
+    if (parakeet_encode_external(*state)) {
+        // the NPU encoder is compiled for a fixed mel window - the graph and
+        // mel buffer must match it exactly, regardless of the audio length
+        state->n_audio_ctx = parakeet_vitisai_n_mel_time(state->ctx_vitisai);
+        if (params.audio_ctx != 0 && params.audio_ctx != state->n_audio_ctx) {
+            PARAKEET_LOG_WARN("%s: audio_ctx=%d ignored, NPU model is compiled for %d mel frames\n",
+                    __func__, params.audio_ctx, state->n_audio_ctx);
+        }
+    }
+#endif
+
     const int n_frames = parakeet_n_len_from_state(state);
 
     if (!parakeet_ensure_encode_sched(*ctx, *state, state->n_audio_ctx)) {
@@ -3572,16 +3695,46 @@ int parakeet_chunk(
             return -6;
         }
     }
-    if (!parakeet_encode_internal(*ctx, *state, 0, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
-        PARAKEET_LOG_ERROR("%s: failed to encode\n", __func__);
-        return -6;
-    }
-
     const size_t tokens_before = state->decoded_tokens.size();
 
-    if (!parakeet_decode(*ctx, *state, state->batch, params.n_threads, &params)) {
-        PARAKEET_LOG_ERROR("%s: failed to decode\n", __func__);
-        return -7;
+#ifdef PARAKEET_USE_VITISAI
+    if (parakeet_encode_external(*state)) {
+        // process the audio in fixed windows matching the compiled NPU model;
+        // the LSTM prediction state carries across window boundaries
+        const int n_ctx = state->n_audio_ctx;
+        for (int offset = 0; offset < std::max(n_frames, 1); offset += n_ctx) {
+            if (!parakeet_encode_internal(*ctx, *state, offset, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
+                PARAKEET_LOG_ERROR("%s: failed to encode (offset=%d)\n", __func__, offset);
+                return -6;
+            }
+
+            const size_t window_tokens_before = state->decoded_tokens.size();
+
+            if (!parakeet_decode(*ctx, *state, state->batch, params.n_threads, &params)) {
+                PARAKEET_LOG_ERROR("%s: failed to decode (offset=%d)\n", __func__, offset);
+                return -7;
+            }
+
+            // token timestamps are window-relative mel frames - globalize them
+            if (offset > 0) {
+                for (size_t i = window_tokens_before; i < state->decoded_token_data.size(); i++) {
+                    state->decoded_token_data[i].t0 += offset;
+                    state->decoded_token_data[i].t1 += offset;
+                }
+            }
+        }
+    } else
+#endif
+    {
+        if (!parakeet_encode_internal(*ctx, *state, 0, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
+            PARAKEET_LOG_ERROR("%s: failed to encode\n", __func__);
+            return -6;
+        }
+
+        if (!parakeet_decode(*ctx, *state, state->batch, params.n_threads, &params)) {
+            PARAKEET_LOG_ERROR("%s: failed to decode\n", __func__);
+            return -7;
+        }
     }
 
     const size_t tokens_after = state->decoded_tokens.size();

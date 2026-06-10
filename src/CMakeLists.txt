@@ -48,6 +48,10 @@ if (WHISPER_OPENVINO)
     find_package(OpenVINO REQUIRED COMPONENTS Runtime)
 endif()
 
+if (PARAKEET_VITISAI)
+    find_package(FlexmlRT REQUIRED)
+endif()
+
 #
 # libraries
 #
@@ -101,6 +105,30 @@ if (WHISPER_OPENVINO)
     set_target_properties(${TARGET} PROPERTIES FOLDER "libs")
 endif()
 
+if (PARAKEET_VITISAI)
+    set(TARGET parakeet.vitisai)
+
+    add_library(${TARGET} OBJECT
+        vitisai/parakeet-vitisai-encoder.h
+        vitisai/parakeet-vitisai-encoder.cpp
+        )
+
+    target_include_directories(${TARGET} PUBLIC
+        .
+        )
+
+    set_property(TARGET ${TARGET} PROPERTY POSITION_INDEPENDENT_CODE ON)
+    set(PARAKEET_EXTRA_FLAGS ${PARAKEET_EXTRA_FLAGS} -DPARAKEET_USE_VITISAI)
+
+    # Add C++17 standard for MSVC
+    if (MSVC)
+        target_compile_options(${TARGET} PRIVATE /std:c++17)
+    endif()
+
+    target_link_libraries(${TARGET} PRIVATE ggml flexmlrt::flexmlrt)
+    set_target_properties(${TARGET} PROPERTIES FOLDER "libs")
+endif()
+
 # whisper
 
 add_library(whisper
@@ -118,6 +146,11 @@ add_library(parakeet
 target_include_directories(parakeet PUBLIC . ../include)
 target_compile_features   (parakeet PUBLIC cxx_std_11)
 target_link_libraries(parakeet PUBLIC ggml Threads::Threads)
+
+if (PARAKEET_VITISAI)
+    target_compile_definitions(parakeet PRIVATE PARAKEET_USE_VITISAI)
+    target_link_libraries(parakeet PRIVATE parakeet.vitisai flexmlrt::flexmlrt)
+endif()
 
 # Set the version numbers
 set_target_properties(whisper PROPERTIES
