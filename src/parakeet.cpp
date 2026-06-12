@@ -3468,6 +3468,11 @@ const char * parakeet_print_system_info(void) {
             }
         }
     }
+
+#ifdef PARAKEET_USE_VITISAI
+    s += "VITISAI = 1 | ";
+#endif
+
     return s.c_str();
 }
 
